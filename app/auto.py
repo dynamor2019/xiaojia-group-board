@@ -56,6 +56,9 @@ NAPCAT = settings.napcat_dir()
 # SnowCat 便携目录（可选）。配了就走它：挂 V8 编译器通道，不看 QQ 的二进制偏移，
 # 所以 QQ 升级之后不用等上游 —— 而 NapCat 已经在 2026-11-12 终止了。
 SNOWCAT = settings.snowcat_dir()
+# 日志里指代"当前这条注入通道"的名字。probe 的是同一个 ws 端口、同一套流程，
+# 换的只是注入方式；写死 NapCat 会让人对着 SnowCat 的日志找 NapCat 的问题。
+CHAN = "SnowCat" if SNOWCAT else "NapCat"
 LOGDIR = settings.data_dir() / "logs"
 PY = sys.executable
 QQ_EXE = settings.qq_exe()
@@ -380,7 +383,11 @@ def run(cmd: list[str], timeout: int, title: str) -> bool:
         log(f"  ! 超时（>{timeout}s）")
         return False
     out, err = _dec(p.stdout), _dec(p.stderr).strip()
-    for ln in [x for x in out.strip().splitlines() if x.strip()][-14:]:
+    lines = [x for x in out.strip().splitlines() if x.strip()]
+    for ln in lines[:-14]:
+        if ln.startswith("!"):
+            log("  " + ln)
+    for ln in lines[-14:]:
         log("  " + ln)
     if err:
         for ln in err.splitlines()[-8:]:
@@ -410,13 +417,13 @@ def main() -> int:
     pids = qq_pids()
     has_win = qq_has_window()
     alive = napcat_alive(6 if pids else 2)
-    log(f"QQ 进程 {len(pids)} 个 ｜ 主窗口 {'有' if has_win else '无'} ｜ NapCat {'在线' if alive else '离线'}")
+    log(f"QQ 进程 {len(pids)} 个 ｜ 主窗口 {'有' if has_win else '无'} ｜ {CHAN} {'在线' if alive else '离线'}")
 
     launched = False
     launcher_pid = None
     closed_user = False          # 是不是我们关掉了用户自己的 QQ（抓完要还回去）
     if alive:
-        log("[1/4] NapCat 在线，直接抓（不动你的 QQ）")
+        log(f"[1/4] {CHAN} 在线，直接抓（不动你的 QQ）")
     else:
         # ── 预检：QQ 的 build 号必须在 NapCat 的偏移表里，否则注定白等 ──
         # 2026-11-11 的事故：QQ 早上自动热更到 9.9.37-54395，NapCat 的表只到
@@ -437,7 +444,7 @@ def main() -> int:
             # 对不上不等于没救：NapCat 平均比 QQ 晚几天跟上。与其让用户自己去
             # GitHub 下 zip 解压覆盖，不如这边问一句、验证一句、真能解决才换。
             if AUTO_UPDATE_NAPCAT:
-                log("      看一眼 NapCat 有没有出息新版 —— 只在它真认这个 QQ 时才换")
+                log("      看一眼 NapCat 有没有出新版本 —— 只在它真认这个 QQ 时才换")
                 h = napcat_update.heal(cp["qq"], NAPCAT, say=log)
                 log(f"      {h['msg']}")
                 if h["ok"]:
@@ -459,15 +466,17 @@ def main() -> int:
             return 7
         if cp["ok"] is None:
             log(f"  ! 没法判断 NapCat 支不支持这个 QQ（{cp['reason']}），照常试一次")
-        elif cp["ok"]:
+        elif cp["ok"] and not SNOWCAT:
+            # SnowCat 分支用的是"跳过预检"的哨兵（ok=True, known_n=0），
+            # 它不是真的比对过偏移表，别打那句"在支持列表里（共 0 个 build）"。
             log(f"      QQ {cp['qq']} 在 NapCat 的支持列表里（共 {cp['known_n']} 个 build）")
         if pids:
             if not has_win:
                 log("[1/4] QQ 在跑但没有任何可见窗口 = 失控状态（僵尸）")
             else:
-                log("[1/4] 检测到你开着 QQ（不是 NapCat 模式）")
+                log(f"[1/4] 检测到你开着 QQ（不是 {CHAN} 模式）")
             if AUTO_CLOSE:
-                log("      按设置先关掉它，再用 NapCat 模式抓 —— 抓完会把你自己的 QQ 重新打开")
+                log(f"      按设置先关掉它，再用 {CHAN} 通道抓 —— 抓完会把你自己的 QQ 重新打开")
                 if not close_user_qq():
                     return 4
                 closed_user = True
@@ -488,7 +497,7 @@ def main() -> int:
                 if closed_user:
                     reopen_user_qq()
                 return 6
-            log("[1/4] 用 NapCat 模式拉起 QQ")
+            log(f"[1/4] 用 {CHAN} 通道拉起 QQ")
             launcher_pid = start_qq()
             if not launcher_pid:
                 if closed_user:
@@ -535,7 +544,7 @@ def main() -> int:
         if closed_user:
             reopen_user_qq()
     elif launched:
-        log("QQ 保持运行（--keep）：NapCat 实例还在占着，先不把普通 QQ 开回来")
+        log(f"QQ 保持运行（--keep）：{CHAN} 实例还在占着，先不把普通 QQ 开回来")
     else:
         log("QQ 是你自己的实例，保持不动")
 
