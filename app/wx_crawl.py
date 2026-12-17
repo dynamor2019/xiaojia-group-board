@@ -14,12 +14,15 @@ wx_crawl.py — 从已解密的微信库里抽取群 @所有人 喊话
 * 群名单：contact.db 的 chat_room（username 形如 1234@chatroom）
 * 群名称：contact.db 的 contact（remark 优先，其次 nick_name）
 * 群公告：contact.db 的 chat_room_info_detail.announcement_（可选）
-* WCDB_CT_message_content=4 表示内容被 zstd 压缩，纯文本消息一般是 0，直接跳过压缩行
+* 解压 zstd 文本和引用消息，只匹配引用者新发的正文。
 """
 from __future__ import annotations
 
 import hashlib
-import json
+import re
+import xml.etree.ElementTree as ET
+import zstandard
+from history_store import combine_groups, load_store, save_store
 import sqlite3
 import sys
 import time
@@ -33,7 +36,9 @@ HERE = Path(__file__).resolve().parent
 DATA = settings.data_dir()
 DECRYPTED = settings.work_dir() / "decrypted"
 
-KEYWORDS = ("@所有人", "@全体成员")
+MENTION = re.compile(r"[@＠][\s\u200b]*(所有人|全体成员|全体(?![一-龥])|all\b)", re.I)
+TEXT_TYPES = "(1, 244813135921)"  # 普通文本、微信引用回复 (57 << 32 | 49)
+DECODER = zstandard.ZstdDecompressor()
 
 SKIP_TABLES = {
     "TimeStamp", "Name2Id", "DeleteInfo", "DeleteResInfo",
@@ -81,22 +86,21 @@ def load_groups() -> tuple[dict[str, str], dict[str, str], dict[str, str]]:
     return names, hash2gid, people
 
 
-def parse_group_content(content: str) -> tuple[str, str]:
-    """群消息文本形如 'wxid_xxx:\\n正文'，拆出 (发送者, 正文)。"""
+def parse_group_content(content, kind=1) -> tuple[str, str]:
+    if isinstance(content, bytes):
+        if content.startswith(b"\x28\xb5\x2f\xfd"):
+            content = DECODER.decompress(content, max_output_size=8 * 1024 * 1024)
+        content = content.decode("utf-8", "replace")
     if not isinstance(content, str):
         return "", ""
-    if ":\n" in content:
-        sender, text = content.split(":\n", 1)
-        return sender.strip(), text
-    return "", content
-
-
-def strip_keywords(text: str) -> str:
-    out = text
-    for k in KEYWORDS:
-        out = out.replace(k, " ")
-    # 常见的全角/半角分隔符
-    return out.strip(" \u2005\u3000\r\n\t，,。:：")
+    prefix = re.match(r"^([^\s:<>]{1,128}):\r?\n", content)
+    sender = prefix[1] if prefix else ""
+    text = content[prefix.end():] if prefix else content
+    if kind != 1:
+        # refermsg 内可能包含旧公告，不应算作一次新提醒。
+        root = ET.fromstring(text.strip())
+        text = root.findtext(".//appmsg/title") or root.findtext("./title") or ""
+    return sender, MENTION.sub(lambda m: "@全体成员" if m[1] == "全体成员" else "@所有人", text)
 
 
 def _look_around(con, tbl: str, sort_seq, ts, sender, people, used=None) -> dict | None:
@@ -109,8 +113,8 @@ def _look_around(con, tbl: str, sort_seq, ts, sender, people, used=None) -> dict
     def fetch(where: str, order: str):
         try:
             return con.execute(
-                f'SELECT sort_seq, create_time, real_sender_id, message_content FROM "{tbl}" '
-                f'WHERE sort_seq {where} ? AND local_type = 1 AND WCDB_CT_message_content = 0 '
+                f'SELECT sort_seq, create_time, local_type, message_content FROM "{tbl}" '
+                f'WHERE sort_seq {where} ? AND local_type IN {TEXT_TYPES} '
                 f'ORDER BY sort_seq {order} LIMIT 16', (sort_seq,)).fetchall()
         except sqlite3.Error:
             return []
@@ -118,7 +122,10 @@ def _look_around(con, tbl: str, sort_seq, ts, sender, people, used=None) -> dict
     def to_cands(rows):
         out = []
         for pseq, pts, _psid, pcontent in rows:
-            psender, ptext = parse_group_content(pcontent)
+            try:
+                psender, ptext = parse_group_content(pcontent, _psid)
+            except (zstandard.ZstdError, ET.ParseError):
+                continue
             out.append({"ts": pts, "sender": psender, "key": pseq,
                         "display": people.get(psender, psender), "text": ptext})
         return out
@@ -143,7 +150,7 @@ def scan(days: int = 30) -> tuple[dict, dict]:
 
     result: dict[str, list] = {}
     stats = {"groups_scanned": 0, "tables": 0, "rows_read": 0,
-             "hits": 0, "bare": 0, "skipped_muted": 0}
+             "hits": 0, "bare": 0, "decode_errors": 0, "compressed": 0, "replies": 0, "skipped_muted": 0}
     _skipped_seen: set[str] = set()
 
     for db_path in sorted(DECRYPTED.glob("message/message_*.db")):
@@ -166,35 +173,34 @@ def scan(days: int = 30) -> tuple[dict, dict]:
             stats["tables"] += 1
             used_seq: set = set()      # 一段正文只能解释一条喊话
             sql = (
-                f'SELECT sort_seq, create_time, real_sender_id, message_content '
+                f'SELECT sort_seq, create_time, local_type, message_content '
                 f'FROM "{tbl}" '
-                f'WHERE create_time >= ? AND local_type = 1 '
-                f'AND WCDB_CT_message_content = 0 '
-                f'AND (message_content LIKE ? OR message_content LIKE ?) '
-                f'ORDER BY create_time'
+                f'WHERE create_time >= ? AND local_type IN {TEXT_TYPES} '
+                f'ORDER BY create_time, sort_seq'
             )
             try:
-                rows = con.execute(
-                    sql,
-                    (cutoff_int, f"%{KEYWORDS[0]}%", f"%{KEYWORDS[1]}%"),
-                ).fetchall()
+                rows = con.execute(sql, (cutoff_int,)).fetchall()
             except sqlite3.Error as e:
                 log(f"  [警告] {db_path.name}/{tbl} 查询失败: {e}")
                 continue
-            if not rows:
-                continue
-            stats["groups_scanned"] += 1
             stats["rows_read"] += len(rows)
             label = f"{names.get(gid, gid)} ({gid})"
-            bucket = result.setdefault(label, [])
-            for sseq, ts, _sid, content in rows:
-                sender, text = parse_group_content(content)
-                if not any(k in text for k in KEYWORDS):
+            for sseq, ts, kind, content in rows:
+                try:
+                    sender, text = parse_group_content(content, kind)
+                except (zstandard.ZstdError, ET.ParseError):
+                    stats["decode_errors"] += 1
                     continue
+                if not MENTION.search(text):
+                    continue
+                bucket = result.setdefault(label, [])
+                stats["compressed"] += isinstance(content, bytes)
+                stats["replies"] += kind != 1
                 sender_disp = people.get(sender, sender)
                 item = {
                     "time": datetime.fromtimestamp(ts).strftime("%Y-%m-%d %H:%M"),
                     "sender": sender_disp,
+                    "mid": str(sseq) if sseq else None,
                     "text": text.strip(),
                 }
                 if ctx.is_bare(item["text"]):
@@ -213,6 +219,7 @@ def scan(days: int = 30) -> tuple[dict, dict]:
     for v in result.values():
         v.sort(key=lambda r: r["time"], reverse=True)
     stats["skipped_muted"] = len(_skipped_seen)
+    stats["groups_scanned"] = len(result)
     return result, stats
 
 
@@ -227,7 +234,16 @@ def write_outputs(data: dict, days: int) -> tuple[Path, Path]:
     out_json = DATA / f"微信群公告_{today}.json"
     out_md = DATA / f"微信群公告_{today}.md"
 
-    out_json.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    data = {k: v for k, v in data.items() if v}
+    previous = max(DATA.glob("微信群公告_????-??-??.json"), default=None)
+    if previous and not data:
+        log("微信扫描结果为空，保留上次快照")
+        return previous, previous.with_suffix(".md")
+    if previous:
+        data = combine_groups(load_store(previous), data, time.time() - days * 86400)
+        for items in data.values():
+            items.reverse()
+    save_store(out_json, data)
 
     lines = [f"# 微信群 @所有人 喊话（近 {days} 天）", ""]
     total = sum(len(v) for v in data.values())

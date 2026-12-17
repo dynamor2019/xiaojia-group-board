@@ -28,6 +28,7 @@ except ImportError:  # 老版本
 
 import ctx
 import settings
+from history_store import combine_groups, load_store, save_store, ts_of
 
 HOST = "127.0.0.1"
 PORT = int(settings.get("qq", "ws_port", 8765))
@@ -50,30 +51,6 @@ seq_no = 0
 
 
 # ----------------------------------------------------------------- 累计库
-def load_store(path) -> dict[str, list]:
-    path = Path(path)
-    if path.exists():
-        try:
-            return json.loads(path.read_text(encoding="utf-8"))
-        except Exception:
-            print(f"! 累计库损坏，按空库处理: {path}", flush=True)
-    return {}
-
-
-def save_store(path, data: dict[str, list]) -> None:
-    path = Path(path)
-    tmp = path.with_suffix(".tmp")
-    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
-    tmp.replace(path)
-
-
-def ts_of(item: dict) -> int:
-    try:
-        return int(dt.datetime.strptime(item["time"], "%Y-%m-%d %H:%M").timestamp())
-    except Exception:
-        return 0
-
-
 def floor_for(last_ts: int, cutoff_ts: int) -> int:
     """增量抓取的下界。库内最新时间往前退 REWIND，再和窗口起点取大。
 
@@ -83,22 +60,6 @@ def floor_for(last_ts: int, cutoff_ts: int) -> int:
     return max(last_ts - REWIND, cutoff_ts) if last_ts else cutoff_ts
 
 
-def merge(old: list, new: list, cutoff_ts: int) -> list:
-    """按 (时间, 正文) 去重，保留 cutoff 之后的。"""
-    seen, out = set(), []
-    for it in list(old) + list(new):
-        if not it.get("time") or ts_of(it) < cutoff_ts:
-            continue
-        k = (it["time"], it.get("sender", ""), (it.get("text") or "")[:80])
-        if k in seen:
-            continue
-        seen.add(k)
-        out.append(it)
-    out.sort(key=lambda x: x["time"])
-    return out
-
-
-# ----------------------------------------------------------------- OneBot
 async def handler(ws):
     global conn
     try:
@@ -123,6 +84,9 @@ async def handler(ws):
     finally:
         if conn is ws:
             conn = None
+            for fut in pending.values():
+                if not fut.done():
+                    fut.set_exception(ConnectionError("NapCat 连接中断"))
         print("[ws] NapCat 断开了", flush=True)
 
 
@@ -134,9 +98,9 @@ async def call(action: str, params: dict | None = None, timeout: float = 40.0):
     echo = str(seq_no)
     fut = asyncio.get_running_loop().create_future()
     pending[echo] = fut
-    await conn.send(json.dumps({"action": action, "params": params or {}, "echo": echo},
-                               ensure_ascii=False))
     try:
+        await conn.send(json.dumps({"action": action, "params": params or {}, "echo": echo},
+                               ensure_ascii=False))
         return await asyncio.wait_for(fut, timeout)
     finally:
         pending.pop(echo, None)
@@ -185,6 +149,8 @@ def pick_hits(all_msgs: list[dict], floor_ts: int) -> list[dict]:
             "sender": it["sender"],
             "text": it["text"],
         }
+        if it.get("mid"):
+            rec["mid"] = it["mid"]
         if ctx.is_bare(it["text"]):
             lo = max(0, i - 10)
             prev = [{"ts": x["ts"], "sender": x["sender"], "display": x["sender"],
@@ -210,14 +176,17 @@ async def crawl_group(gid, name, pages: int, pace: float, floor_ts: int):
     发一条 @所有人"，正文就在紧挨着的前一条里。以前只留命中行，正文白丢了。
     """
     seen, seq, batches = set(), 0, []
+    issue = None
     for page in range(pages):
         try:
             r = await call("get_group_msg_history",
                            {"group_id": int(gid), "message_seq": seq, "count": 100})
+            msgs = (r.get("data") or {}).get("messages")
+            if r.get("retcode", 0) or r.get("status") == "failed" or not isinstance(msgs, list):
+                raise RuntimeError(r.get("wording") or "历史消息响应异常")
         except Exception as e:
-            print(f"    ! 第{page+1}页失败: {e}", flush=True)
+            issue = f"第{page+1}页失败: {type(e).__name__} {e}"
             break
-        msgs = ((r or {}).get("data") or {}).get("messages") or []
         if not msgs:
             break
         new = 0
@@ -225,7 +194,8 @@ async def crawl_group(gid, name, pages: int, pace: float, floor_ts: int):
         batch = []
         for m in msgs:
             mid = m.get("message_id") or m.get("msgId")
-            if mid in seen:
+            mid = mid or m.get("message_seq")
+            if mid is not None and mid in seen:
                 continue
             seen.add(mid)
             new += 1
@@ -234,6 +204,7 @@ async def crawl_group(gid, name, pages: int, pace: float, floor_ts: int):
                 oldest = ts
             batch.append({
                 "ts": ts,
+                "mid": mid,
                 "sender": (m.get("sender") or {}).get("card")
                           or (m.get("sender") or {}).get("nickname")
                           or str(m.get("user_id") or ""),
@@ -241,18 +212,23 @@ async def crawl_group(gid, name, pages: int, pace: float, floor_ts: int):
                 "at": is_at_all(m),
             })
         if new == 0:
+            issue = "翻页没有进展"
             break
         batches.append(batch)
         if floor_ts and oldest is not None and oldest <= floor_ts:
             break  # 已经翻到上次抓过的位置，后面都是旧的
         seq = msgs[0].get("message_seq") or msgs[0].get("message_id") or 0
         if not seq:
+            issue = "缺少翻页序号"
             break
-        await asyncio.sleep(pace)
+        if page + 1 < pages:
+            await asyncio.sleep(pace)
+    else:
+        issue = "达到翻页上限"
 
     # 翻页是"从新往旧"，按页倒过来拼才是时间正序
     all_msgs = [x for b in reversed(batches) for x in b]
-    return pick_hits(all_msgs, floor_ts)
+    return pick_hits(all_msgs, floor_ts), issue
 
 
 async def main_async(args):
@@ -271,6 +247,8 @@ async def main_async(args):
     print(f"已登录: {me.get('nickname')} ({me.get('user_id')})", flush=True)
 
     groups = (await call("get_group_list")).get("data") or []
+    if not groups:
+        raise RuntimeError("群列表为空，保留上次结果")
     if args.groups:
         want = {g.strip() for g in args.groups.split(",")}
         groups = [g for g in groups if str(g.get("group_id")) in want]
@@ -292,39 +270,41 @@ async def main_async(args):
     now = dt.datetime.now()
     cutoff_ts = int((now - dt.timedelta(days=args.days)).timestamp()) if args.days > 0 else 0
 
-    store = {} if args.full else load_store(args.store)
+    store = combine_groups(load_store(args.store), {}, cutoff_ts)
     mode = "全量" if (args.full or not store) else "增量"
     print(f"模式：{mode} ｜ 窗口：近 {args.days} 天 ｜ 共 {len(groups)} 个群，每群最多 {args.pages} 页\n",
           flush=True)
 
-    added_total = 0
-    for i, g in enumerate(groups, 1):
-        gid = g.get("group_id")
-        name = g.get("group_name") or str(gid)
+    limit = asyncio.Semaphore(args.workers)
+    latest = {key.rsplit(" (", 1)[-1]: ts_of(items[-1]) for key, items in store.items()}
+
+    async def fetch(i, group):
+        gid = group["group_id"]
+        name = group.get("group_name") or str(gid)
         key = f"{name} ({gid})"
-        old = store.get(key, [])
-        last_ts = max((ts_of(x) for x in old), default=0)
-        floor = floor_for(last_ts, cutoff_ts)
+        last = 0 if args.full else latest.get(f"{gid})", 0)
+        async with limit:
+            print(f"[{i}/{len(groups)}] {name}", flush=True)
+            try:
+                hits, issue = await crawl_group(gid, name, args.pages, args.pace,
+                                                floor_for(last, cutoff_ts))
+                return key, hits, issue
+            except Exception as exc:
+                return key, [], f"{type(exc).__name__}: {exc}"
 
-        print(f"[{i}/{len(groups)}] {name}" + (f"  ← 上次 {dt.datetime.fromtimestamp(last_ts):%m-%d %H:%M}"
-                                              if last_ts else ""), flush=True)
-        try:
-            hits = await crawl_group(gid, name, args.pages, args.pace, floor)
-        except Exception as e:
-            print(f"    ! 跳过: {e}", flush=True)
-            continue
-
-        merged = merge(old, hits, cutoff_ts)
-        if merged:
-            store[key] = merged
-        add = max(0, len(merged) - len(old))
-        added_total += add
-        # 回看窗口取回的消息里大部分是已有的，报「新增 hits 条」会虚高
-        if add:
-            print(f"    -> 新增 {add} 条，累计 {len(merged)} 条", flush=True)
-
-    # 清掉窗口内的空群，避免库里越积越脏
-    store = {k: v for k, v in store.items() if v}
+    results = await asyncio.gather(*(fetch(i, g) for i, g in enumerate(groups, 1)))
+    fresh = {}
+    failures = 0
+    for key, hits, issue in results:
+        if issue:
+            print(f"! 抓取不完整 {key} {issue}", flush=True)
+            failures += 1
+        fresh[key] = hits
+    if results and failures == len(results) and not any(fresh.values()):
+        raise RuntimeError("未完整抓取任何群，保留上次结果")
+    before = sum(map(len, store.values()))
+    store = combine_groups(store, fresh, cutoff_ts)
+    added_total = sum(map(len, store.values())) - before
 
     stamp = now.date().isoformat()
     out = Path(args.out) if args.out else settings.data_dir() / f"群公告_{stamp}.md"
@@ -339,9 +319,10 @@ async def main_async(args):
             for it in sorted(items, key=lambda x: x["time"], reverse=True):
                 f.write(f"- **{it['time']}** ｜ {it['sender']}\n  {it['text']}\n")
             f.write("\n")
-    path.with_suffix(".json").write_text(
-        json.dumps(store, ensure_ascii=False, indent=2), encoding="utf-8")
     save_store(args.store, store)
+    save_store(path.with_suffix(".json"), store)
+    if failures:
+        print(f"! {failures} 个群抓取不完整，已合并可用消息并保留窗口内历史", flush=True)
 
     print(f"\n完成：本次新增 {added_total} 条 ｜ 库内 {total} 条 / {len(store)} 群 -> {out}", flush=True)
     server.close()
@@ -352,11 +333,12 @@ async def main_async(args):
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     ap.add_argument("--pages", type=int, default=15, help="每群最多翻几页（每页100条）")
+    ap.add_argument("--workers", type=int, choices=range(1, 9), default=4)
     ap.add_argument("--pace", type=float, default=0.35)
     ap.add_argument("--groups", default="")
     ap.add_argument("--out", default="")
     ap.add_argument("--days", type=int, default=30, help="窗口天数；0 = 不限")
-    ap.add_argument("--full", action="store_true", help="忽略累计库，全量重刷")
+    ap.add_argument("--full", action="store_true", help="全量回查并合并历史")
     ap.add_argument("--store", default=str(settings.data_dir() / "data_store.json"),
                     help="累计库路径")
 

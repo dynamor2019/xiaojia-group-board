@@ -53,6 +53,7 @@ def banner(title: str) -> None:
 def ensure_deps() -> bool:
     """websockets 只在抓 QQ 时用得上，缺了就装；装不上也不拦着开看板。"""
     try:
+        import zstandard
         import websockets  # noqa: F401
         return True
     except ImportError:
@@ -60,7 +61,7 @@ def ensure_deps() -> bool:
     req = APP_DIR / "requirements.txt"
     if not req.exists():
         return False
-    say("[1/3] 首次运行，安装依赖（只有一个 websockets）…")
+    say("[1/3] 首次运行，安装依赖（websockets 和 zstandard）…")
     try:
         p = subprocess.run([sys.executable, "-m", "pip", "install", "-r", str(req)],
                            capture_output=True, timeout=300)

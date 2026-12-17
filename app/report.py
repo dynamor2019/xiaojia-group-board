@@ -172,17 +172,18 @@ def collect(today: date, days: int = 30, sources=None) -> list[dict]:
                 raw = (rec.get("text") or "").replace("「@所有人」", "").strip()
                 text = re.sub(r"\s+", " ", raw)
                 ctx_text = re.sub(r"\s+", " ", (rec.get("ctx") or "").strip())
-                if not ctx.body_of(text) and not ctx_text:
+                bare = not (ctx.body_of(text) or ctx_text)
+                if bare:
                     dropped_bare += 1                          # 只喊了 @所有人，上文也找不到
-                    continue
                 analysis = ctx_text or text
                 dls = [d for d in extract_deadlines(analysis, dt.date()) if d >= dt.date()]
                 dl = dls[-1].isoformat() if dls else None
                 if dl and date.fromisoformat(dl) < today:
                     dropped_expired += 1
-                    continue                                   # 过期的不要展示
+
                 rows.append(
                     {
+                        "bare": bare,
                         "g": gname,
                         "gid": gid,
                         "t": rec["time"],
@@ -918,7 +919,7 @@ mark{background:rgba(255,214,10,.28);color:inherit;padding:0 2px;border-radius:3
     </div>
   </div>
   <div class="stats">
-    <div class="stat"><b>%%TOTAL%%</b><span>@所有人 消息</span></div>
+    <div class="stat"><b id="visibleTotal">%%TOTAL%%</b><span>@所有人 消息</span></div>
     <div class="stat"><b>%%GN%%</b><span>有喊话的群</span></div>
     <div class="stat click" id="stSoon" title="点一下：只看带截止时间的"><b style="color:var(--hot)">%%SOON%%</b><span>14 天内到期</span></div>
     <div class="stat click" id="stDone" title="点一下：显示 / 收起已完成的条目"><b id="doneN" style="color:var(--ok)">0</b><span id="doneLbl">已完成</span></div>
@@ -927,6 +928,8 @@ mark{background:rgba(255,214,10,.28);color:inherit;padding:0 2px;border-radius:3
     <input type="search" id="q" placeholder="搜内容 / 发件人 / 群名，空格分隔多个词">
     <select id="gsel"><option value="">全部群</option></select>
     <label class="chk"><input type="checkbox" id="onlyTodo"> 只看带截止时间的</label>
+    <label class="chk"><input type="checkbox" id="showArchive"> 含过期及缺正文</label>
+    <button id="lastRefresh" hidden>上次刷新日志</button>
     <label class="chk"><input type="checkbox" id="hideDone"> 隐藏已完成</label>
     <span class="saver" id="saver">状态检测中…</span>
     <details class="mutedbox" id="mutedBox">
@@ -1066,6 +1069,8 @@ const CKEY = 'qad3';
 const q = document.getElementById('q');
 const gsel = document.getElementById('gsel');
 const onlyTodo = document.getElementById('onlyTodo');
+const showArchive = document.getElementById('showArchive');
+showArchive.addEventListener('change', () => { savePrefs(); render(); });
 const hideDone = document.getElementById('hideDone');
 const doneN = document.getElementById('doneN');
 const doneLbl = document.getElementById('doneLbl');
@@ -1111,7 +1116,7 @@ function readPrefs() {
 }
 function savePrefs() {
   const s = JSON.stringify({
-    hideDone: hideDone.checked, onlyTodo: onlyTodo.checked, theme: themeNow(), fs: FS
+    showArchive: showArchive.checked, hideDone: hideDone.checked, onlyTodo: onlyTodo.checked, theme: themeNow(), fs: FS
   });
   try { localStorage.setItem(PKEY, s); } catch (e) {}
   try {
@@ -1120,6 +1125,7 @@ function savePrefs() {
 }
 const PREF = readPrefs();
 /* 默认：隐藏已完成 = 勾上（标完就不想再看见它），只看带日期的 = 不勾 */
+showArchive.checked = !!PREF.showArchive;
 hideDone.checked = PREF.hideDone === undefined ? true : !!PREF.hideDone;
 onlyTodo.checked = !!PREF.onlyTodo;
 
@@ -1350,7 +1356,7 @@ function groupHTML(g, rs, qs) {
   const must = !!(qs.length || onlyTodo.checked || gsel.value || !hideDone.checked);
   const open = (must || openMem.get(k) === true) ? ' open' : '';
   const body = rs.map(r => {
-    const main = r.x || r.c || '';
+    const main = r.x || r.c || '@所有人（未找到关联正文）';
     const extra = (r.x && r.c)
       ? '<div class="msg-c">↑ 上下文：' + hl(r.c, qs) + '<span>' + esc(r.cf) + '</span></div>'
       : ((!r.x && r.c) ? '<div class="msg-cf">↑ 这条只发了 @所有人，正文取自上下文 · ' +
@@ -1358,7 +1364,7 @@ function groupHTML(g, rs, qs) {
     return '<div class="msg' + (done.has(r.i) ? ' done' : '') + '">' +
       '<div class="msg-h"><b>' + esc(r.s || '未知') + '</b><span>' + r.t + '</span>' +
         '<span class="tag">' + r.k + '</span>' +
-        (r.d ? '<span class="dtag">截止 ' + r.d + '</span>' : '') +
+        (r.d ? '<span class="dtag">截止 ' + r.d + (r.n < 0 ? ' · 已过期' : '') + '</span>' : '') +
         btnHTML(r.i) + '</div>' +
       '<div class="msg-x">' + hl(main, qs) + '</div>' + extra + '</div>';
   }).join('');
@@ -1388,6 +1394,7 @@ function renderCol(src, qs, gv, ot, hd) {
   const rows = DATA.filter(r => (r.src || 'QQ') === src)
     .filter(r => !muted.has(src + '|' + r.gid))
     .filter(r => {
+      if (!showArchive.checked && (r.bare || r.n < 0)) return false;
       if (gv && r.g !== gv) return false;
       if (ot && !r.d) return false;
       if (hd && done.has(r.i)) return false;
@@ -1451,6 +1458,7 @@ function render() {
   renderCol('QQ', qs, gv, ot, hd);
   renderCol('微信', qs, gv, ot, hd);
   /* 标记过的都算「已完成」，哪怕它已经被收起来 */
+  document.getElementById('visibleTotal').textContent = document.querySelectorAll('.grp .msg').length;
   doneN.textContent = done.size;
   doneLbl.textContent = done.size ? (hd ? '已完成 · 已收起' : '已完成 · 显示中') : '已完成';
   /* 「42 已完成」但点开只看见 37 条，会像丢数据 —— 差额是已经过期 / 超出近 N 天的，
@@ -1527,9 +1535,37 @@ const cDot = document.getElementById('cDot');
 const cTitle = document.getElementById('cTitle');
 document.getElementById('cClose').onclick = () => con.classList.remove('show');
 
+const lastRefresh = document.getElementById('lastRefresh');
+function loadRefreshLog() {
+  try {
+    const saved = JSON.parse(sessionStorage.getItem('lastRefresh'));
+    if (!saved) return;
+    lastRefresh.hidden = false;
+    lastRefresh.textContent = saved.failed ? '上次刷新有异常 · 查看日志' : '上次刷新日志';
+    lastRefresh.onclick = () => {
+      conClear();
+      conLine(saved.log);
+      conShow(saved.title, false);
+    };
+  } catch {}
+}
+loadRefreshLog();
 let pollTimer = null;
+let closeRefresh = null;
+function finishRefresh(title, failed, reload) {
+  conShow(title, false);
+  try {
+    sessionStorage.setItem('lastRefresh', JSON.stringify({title, failed, log: cBody.innerText}));
+    loadRefreshLog();
+  } catch {}
+  closeRefresh = setTimeout(() => {
+    con.classList.remove('show');
+    if (reload) location.reload();
+  }, failed ? 2500 : 700);
+}
 
 function conShow(title, running) {
+  clearTimeout(closeRefresh);
   cTitle.textContent = title;
   cDot.className = 'dot' + (running ? ' run' : '');
   con.classList.add('show');
@@ -1556,42 +1592,34 @@ function pollRefresh() {
     });
     if (s.running) {
       conShow('刷新中… ' + s.elapsed + ' 秒', true);
+      pollTimer = setTimeout(pollRefresh, 800);
       return;
     }
-    if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
     btnRefresh.disabled = false;
     btnRefresh.textContent = '↻ 刷新数据';
-    if (s.rc === 0) {
-      conShow('刷新完成，正在重载看板…', false);
-      setTimeout(() => location.reload(), 1100);
-    } else if (s.rebuilt) {
-      /* 有报错，但看板确实重写过了 —— 另一路抓到了新数据。
-         不 reload 的话，新抓到的内容就躺在磁盘上没人看见。 */
-      conShow('刷新结束，有报错（见上），不过另一路抓到了新数据，正在重载…', false);
-      setTimeout(() => location.reload(), 2500);
-    } else {
-      /* 把返回码翻译成人话。光说"有报错"，用户还是得回头看日志。 */
-      const why = {2: 'QQ 拉不起来', 3: '抓取出错，看板没动',
-                   4: 'QQ 关不掉', 6: '还没填 QQ 号',
-                   7: 'QQ 版本和 NapCat 对不上，这次只抓了微信'}[s.rc];
-      conShow('刷新结束，有报错（见上）' + (why ? ' · ' + why : ''), false);
-    }
-  }).catch(() => {
-    if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
-  });
+    const failed = s.rc !== 0 || s.lines.some(l => l.includes('抓取不完整') || /解析失败 [1-9]/.test(l));
+    finishRefresh(failed ? '刷新有异常，可查看上次刷新日志' : '刷新完成', failed, s.rc === 0 || s.rebuilt);
+  }).catch(refreshUnavailable);
+}
+
+function refreshUnavailable() {
+  btnRefresh.disabled = false;
+  btnRefresh.textContent = '↻ 刷新数据';
+  finishRefresh('无法连接刷新服务，请检查看板服务是否运行', true, false);
 }
 
 btnRefresh.onclick = () => {
+  clearTimeout(pollTimer);
   btnRefresh.disabled = true;
   btnRefresh.textContent = '刷新中…';
   conClear();
   conShow('准备刷新…', true);
-  fetch('/api/refresh', { method: 'POST' }).then(r => r.json()).then(x => {
-    if (!x.ok) conLine('已经有一个刷新在跑了，等它结束。', '#fcd34d');
+  fetch('/api/refresh', { method: 'POST' }).then(r => r.json()).then(() => {
     pollRefresh();
-    pollTimer = setInterval(pollRefresh, 800);
-  });
+  }).catch(refreshUnavailable);
 };
+
+
 
 function renderDoctor(d) {
   conClear();
@@ -2193,7 +2221,7 @@ def build(today: date, days: int = 30, sources=None,
         "%%GN%%": str(len(groups)),
         "%%SOON%%": str(soon),
         "%%GROUPSJSON%%": json.dumps(groups, ensure_ascii=False, separators=(",", ":")),
-        "%%DATA%%": json.dumps(rows, ensure_ascii=False, separators=(",", ":")),
+        "%%DATA%%": json.dumps(rows, ensure_ascii=False, separators=(",", ":")).replace("<", r"<"),
         "%%DONE%%": json.dumps(st.get("done") or [], ensure_ascii=False, separators=(",", ":")),
         "%%MUTED%%": json.dumps(st.get("muted") or [], ensure_ascii=False, separators=(",", ":")),
         "%%SHADOW%%": json.dumps(shadow, ensure_ascii=False, separators=(",", ":")),

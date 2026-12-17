@@ -496,10 +496,11 @@ def doctor() -> dict:
     add("Python", v >= (3, 10), f"{sys.version.split()[0]}　{sys.executable}", "fail")
 
     try:
+        import zstandard
         import websockets
         add("websockets", True, getattr(websockets, "__version__", "已安装"))
     except ImportError:
-        add("websockets", False, "未安装 —— 点下面的链接自动装", "fail", fix="deps")
+        add("websockets / zstandard", False, "未安装 —— 点下面的链接自动装", "fail", fix="deps")
 
     if settings.CONFIG_FILE.exists():
         add("config.json", True, str(settings.CONFIG_FILE))

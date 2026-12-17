@@ -109,6 +109,7 @@ def step_crawl(days: int) -> dict | None:
     import wx_crawl
 
     data, stats = wx_crawl.scan(days)
+    log(f"      命中压缩消息 {stats['compressed']} 条，引用回复 {stats['replies']} 条（可重叠），解析失败 {stats['decode_errors']} 条")
     wx_crawl.write_outputs(data, days)
     bare = stats.get("bare", 0)
     log(f"      {stats.get('groups_scanned', 0)} 个群 / {stats.get('hits', 0)} 条"
